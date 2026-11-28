@@ -14,9 +14,12 @@ output: html_document
 # Packages
 # =====================================================================
 library(tidyverse)
-library(here)
 library(amt)
 library(survival)
+library(sf)      # CHANGED (v3): needed to build the road distance raster if it is missing
+library(terra)   # CHANGED (v3): needed to extract road distance at step end points
+select <- dplyr::select
+filter <- dplyr::filter
 ```
 
 ```{r}
@@ -24,18 +27,26 @@ library(survival)
 # Setting up UHC
 # =====================================================================
 
-#Folder with the saved final SSF models (*_ssf_v2_final_wet.rds / *_dry.rds). 
-ssf_dir <- here("data", "SSF_results") 
+# CHANGED (v3): project root set directly, same as the SSF code (here() was resolving to Downloads)
+root <- path.expand("~/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/outputs/ssf_v3")
+stopifnot(dir.exists(root))
+out_path <- function(...) file.path(root, "outputs", ...)
+
+#Folder with the saved v3 SSF results (ssf_v3_results.rds). 
+# CHANGED (v3): this is now outputs/ssf_v3 and holds ONE file with all six models (a named list: etosha_wet, etosha_dry, ...)
+ssf_dir <- out_path("ssf_v3") 
 
 #Folder with the _v2 seasonal step files (ele_trk_extract_<pop>_<season>_v2.rds) that the SSFs were fit to. 
-steps_dir <- here("data", "ele_trk_data")
+# CHANGED (v3): these are in outputs/ (same files the v3 SSF code reads)
+steps_dir <- out_path()
 
 #covariates in SSF 
-#NOTE: no longer hard-coded. The covariates (terms) for each model are now read from the saved final SSF, 
-#so the UHC always matches the SSF exactly (including crossing terms, ephemeral_rivers_prox, etc.)
+#NOTE: no longer hard-coded. The covariates (terms) for each model are now read from the saved SSF results, 
+#so the UHC always matches the SSF exactly (including crossing terms, ephemeral_rivers_prox, road_log, etc.)
+#CHANGED (v3): crossing terms that were dropped in the SSF (<50 used crossings) are automatically absent here too.
 
 # extra_vars are covariates kept in the test data but NOT in the model. THey are plotted anyway. 
-# one entry per saved model: pop = population, season = wet/dry (names match the files in SSF_results)
+# one entry per saved model: pop = population, season = wet/dry (names match the keys in ssf_v3_results.rds)
 model_specs <- list(
   etosha_wet = list(pop = "etosha", season = "wet", extra_vars = character(0)),
   etosha_dry = list(pop = "etosha", season = "dry", extra_vars = character(0)),
@@ -44,7 +55,7 @@ model_specs <- list(
   west_wet   = list(pop = "west",   season = "wet", extra_vars = character(0)),
   west_dry   = list(pop = "west",   season = "dry", extra_vars = character(0))
   # Example: check whether a covariate that is NOT in the model is needed by plotting it as an extra variable:
-  # etosha_wet = list(pop = "etosha", season = "wet", extra_vars = "ephemeral_rivers_dist")
+  # etosha_wet = list(pop = "etosha", season = "wet", extra_vars = "road_dist")   # CHANGED (v3): road_dist (km) is available as an extra var; fence distance is no longer in the model
 )
 
 prop_train <- 0.8 #80% training / 20% test
@@ -54,27 +65,79 @@ n_samp <- 200 #number of bootstrap draws (grey lines). Should actually be around
 max_test_strata <- 20000 #cap on number of test strata used 
 seed <- 123 #makes exact same random split and bootstrap draws 
 
-uhc_dir <- here("validation_output", "uhc")
+# CHANGED (v3): if TRUE, NA land cover (grassland/shrubland/tree_cover) is set to 0 as in the old UHC.
+# The v3 SSF used drop_na() instead, so FALSE keeps the UHC data identical to what the SSF was fit to.
+na_to_zero_landcover <- FALSE
+
+# CHANGED (v3): strata are built as id + "__" + step_id_, exactly like strata_key in the SSF code
+id_col <- "id"
+strata_col <- "step_id_"
+
+# CHANGED (v3): saved to outputs/validation_output/uhc_v3 so v2 results are not overwritten
+uhc_dir <- out_path("validation_output", "uhc_v3")
 dir.create(uhc_dir, recursive = TRUE, showWarnings = FALSE)
 ```
 
 ```{r}
 # ---------------------------------------------------------------------
-# Read the model specification from the saved final SSF
+# Road distance raster (CHANGED (v3): new, copied from the SSF code)
 # ---------------------------------------------------------------------
-# NEW: opens the saved final model and pulls out (1) the covariate names and (2) the stratum column.
-# Works for plain survival::clogit objects (West/Etosha/KAZA saves) and for amt fit_clogit objects (which keep the coxph in $model).
-get_model_info <- function(model_file) {
-  if (!file.exists(model_file))
-    stop("Model file not found: ", model_file, "\nFiles in that folder: ",
-         paste(list.files(dirname(model_file)), collapse = ", "))
-  m  <- readRDS(model_file)
-  mm <- if (!is.null(m$model) && inherits(m$model, "coxph")) m$model else m
-  labs <- attr(terms(mm), "term.labels")
-  strata_lab <- grep("^strata\\(", labs, value = TRUE)
-  if (length(strata_lab) != 1) stop("Expected one strata() term in ", basename(model_file))
-  list(terms      = setdiff(labs, strata_lab),                 # model covariates
-       strata_col = sub("^strata\\((.*)\\)$", "\\1", strata_lab)) # e.g. "step_id_" (Etosha/West) or "step_id" (KAZA)
+# road_log = log(road distance km + 0.25) is not stored in the step files, so it has to be rebuilt the same way as in the SSF.
+linear_folder    <- file.path("/Users/marissabrenner/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/data/Linear_features/roads_selected_exported.shp")
+vet_fence_folder <- file.path("/Users/marissabrenner/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/data/Linear_features/all_vet_fences/dist_vetfences_500m.tif")
+road_dist_path   <- file.path(linear_folder, "dist_roads_500m.tif")
+
+# checks that the inputs exist BEFORE the slow part, so a wrong path fails with a clear message
+stopifnot(dir.exists(linear_folder), dir.exists(vet_fence_folder))
+dir.create(dirname(road_dist_path), recursive = TRUE, showWarnings = FALSE)   # NEW: writeRaster() will not create the folder
+
+# The raster is built once (if missing) from the same road vector used for road_cross, on the 500 m fence-distance grid.
+if (!file.exists(road_dist_path)) {
+  roads <- st_read(file.path(linear_folder, "roads_selected_exported.shp"), quiet = TRUE) |> st_zm()
+  tmpl  <- rast(file.path(vet_fence_folder, "dist_vetfences_500m.tif"))   # 500 m grid used for the SSF road distance
+  ncell(tmpl)   # just to see how big the full grid is
+
+  # crop to the study area (KAZA's extent contains Etosha and West) plus a margin so distances near the edge stay correct
+  study_ext <- ext(project(as.polygons(ext(12, 26, -22, -16), crs = "EPSG:4326"), crs(tmpl)))
+  tmpl      <- crop(tmpl, study_ext)
+  ncell(tmpl)   # should be much smaller than above
+
+  roads_v <- crop(vect(st_transform(roads, crs(tmpl))), ext(tmpl))
+  road_r  <- rasterize(roads_v, tmpl, field = 1, touches = TRUE)
+
+  system.time(
+    writeRaster(distance(road_r), road_dist_path, overwrite = TRUE)   # metres
+  )
+}
+road_dist_r <- rast(road_dist_path)
+global(road_dist_r, c("min", "max"), na.rm = TRUE)   # checkpoint: min 0, max in the tens of thousands (metres)
+
+add_road_dist <- function(d, pop) {
+  xy <- as.matrix(d[, c("x2_", "y2_")])
+  if (max(abs(xy[, 1]), na.rm = TRUE) > 180)
+    stop(pop, " step coordinates look projected; reproject them to lon/lat before extracting.")
+  d$road_dist <- terra::extract(road_dist_r, xy)[, 1] / 1000   # km
+  d$road_log <- log(d$road_dist + 0.25)
+  d
+}
+```
+
+
+```{r}
+# ---------------------------------------------------------------------
+# Read the model specification from the saved v3 SSF results
+# ---------------------------------------------------------------------
+# NEW: opens ssf_v3_results.rds once and pulls out (1) the covariate names and (2) the stratum column.
+# CHANGED (v3): the v3 results file holds coefficient tables (not the fitted models), so the covariates are the 'term' column
+# of each model's coefs table. The stratum column is the strata_key the SSF built (id + step_id_), which is rebuilt in load_steps().
+ssf_results <- readRDS(file.path(ssf_dir, "ssf_v3_results.rds"))
+
+get_model_info <- function(model_name) {
+  if (!model_name %in% names(ssf_results))
+    stop("Model '", model_name, "' not in ssf_v3_results.rds. Models there: ",
+         paste(names(ssf_results), collapse = ", "))
+  list(terms      = ssf_results[[model_name]]$coefs$term,   # model covariates (crossing terms already filtered by the SSF)
+       strata_col = strata_col)                             # "step_id_"; combined with id in load_steps()
 }
 
 # ---------------------------------------------------------------------
@@ -86,32 +149,37 @@ get_model_info <- function(model_file) {
 #reload finished products 
 #CHANGED: loads ONE _v2 seasonal rds file (instead of a folder of batch files). 
 #keep = columns we actually need, so the big table is thinned right away to save memory
-load_steps <- function(file, strata_col, keep) {
+load_steps <- function(file, pop, strata_col, keep) {
   if (!file.exists(file)) stop("Step file not found: ", file)
   message("Reading ", basename(file))
   dat <- readRDS(file) |> as_tibble()
+  
+  # CHANGED (v3): the SSF accepts either case_ or case; make sure case_ exists
+  if (!"case_" %in% names(dat) && "case" %in% names(dat)) dat <- dat |> rename(case_ = case)
   
   #just making sure step_id_ is there 
   #(here: making sure the stratum column the model was fit with is there)
   if (!strata_col %in% names(dat))
     stop("No '", strata_col, "' column. Columns: ", paste(names(dat), collapse = ", "))
+  if (!id_col %in% names(dat))
+    stop("No '", id_col, "' column. Columns: ", paste(names(dat), collapse = ", "))
   
-  #whatever the SSF called its stratum column gets renamed to step_id_ so the rest of the workflow uses one name
-  dat <- dat |>
-    mutate(step_id_ = as.character(.data[[strata_col]])) |>
-    select(any_of(c("id", "season", "case_", "step_id_", keep)))
+  # CHANGED (v3): add road_dist / road_log (needs x2_, y2_, so this is done BEFORE thinning columns)
+  if (any(c("road_log", "road_dist") %in% keep)) dat <- add_road_dist(dat, pop)
   
   #Taking elephant idenfier colum (id) an dthe current local step id column (step_id) and brings them together to make unique stratum IDs to prevent data from different elephants leaking into the same group
-  #only does this if the stratum IDs are not already prefixed with the elephant id (the _v2 Etosha/West files already are)
-  already_prefixed <- all(str_starts(dat$step_id_, paste0(dat$id, "_")))
-  if (!already_prefixed) dat <- dat |> mutate(step_id_ = paste(id, step_id_, sep = "_"))
+  #CHANGED (v3): always built this way ("__" separator), identical to strata_key in the SSF (KAZA's step_id_ restarts per animal, so this is needed everywhere)
+  #the result is stored in step_id_ so the rest of the workflow uses one name
+  dat <- dat |>
+    mutate(step_id_ = paste(.data[[id_col]], .data[[strata_col]], sep = "__")) |>
+    select(any_of(c("id", "season", "case_", "step_id_", keep)))
   dat
 }
 # --------------------------------------------------------------------- 
 # add transform 
 # ---------------------------------------------------------------------
 # Not in the workflow: a hook for transformed covariates (sin/cos of aspect, log of population, etc.). It currently does nothing. If there is a transformed variable here, use it in BOTH the SSF and the UHC so the two stay in sync.
-# right now there are only raw variables in the model. If we see in the plots that the black falls outside the envelope for aspect, world_pop, or distance variable, that is a problem. 
+# right now there are only raw variables in the model (road_log is built in add_road_dist(), same as in the SSF). If we see in the plots that the black falls outside the envelope for aspect, world_pop, or distance variable, that is a problem. 
 add_transforms <- function(dat) {
   dat |> mutate(
     # aspect_sin    = sin(aspect * pi / 180),   # uncomment if aspect is in degrees
@@ -132,9 +200,12 @@ clean_for_uhc <- function(dat, vars) {
   if (length(missing_vars) > 0)
     stop("Covariates not in data: ", paste(missing_vars, collapse = ", "))
 
+  # CHANGED (v3): optional. Looks at the categorical land cover layers, so if a GPS point falls on a pixel where these values are NA, it changes it to 0, so it doesn't drop those rows completely and that it still matches the model. 
+  # Off by default because the v3 SSF dropped NA rows (drop_na) instead of filling them with 0.
+  if (na_to_zero_landcover)
+    dat <- dat |> mutate(across(any_of(c("grassland", "shrubland", "tree_cover")), ~ replace_na(.x, 0)))
+
   dat <- dat |>
-    # Looks at the categorical land cover layers, so if a GPS point falls on a pixel where these values are NA, it changes it to 0, so it doesn't drop those rows completely and that it still matches the model. 
-    mutate(across(any_of(c("grassland", "shrubland", "tree_cover")), ~ replace_na(.x, 0))) |>
     # Scans every row of the dataset across model variables, so if a row contains NA, the row is dropped. Equivalent to the vignette's na.omit().
     filter(if_all(all_of(vars), is.finite))
 
@@ -199,8 +270,8 @@ run_uhc <- function(spec, model_name) {
   if (file.exists(out_rds)) { message(tag, ": loading saved result"); return(readRDS(out_rds)) }
   message("=== ", tag, " ===")
 
-  # NEW: read the covariates and stratum column from this model's saved final SSF
-  info <- get_model_info(file.path(ssf_dir, paste0(spec$pop, "_ssf_v2_final_", spec$season, ".rds")))
+  # NEW: read the covariates and stratum column from this model's entry in the saved v3 SSF results
+  info <- get_model_info(model_name)
   message("Model terms: ", paste(info$terms, collapse = ", "))
   
   # All columns we need = model terms + extra candidate variables
@@ -212,8 +283,9 @@ run_uhc <- function(spec, model_name) {
   # SSF fits wet and dry as separate models, so each gets its own UHC
   # (the _v2 files are already one season each, the season filter is just a safety check)
   pop_dat <- load_steps(file.path(steps_dir, paste0("ele_trk_extract_", spec$pop, "_", spec$season, "_v2.rds")),
-                        info$strata_col, keep = vars)
-  dat <- pop_dat |> filter(season == spec$season) |> add_transforms() |> clean_for_uhc(vars)
+                        spec$pop, info$strata_col, keep = vars)
+  if ("season" %in% names(pop_dat)) pop_dat <- pop_dat |> filter(season == spec$season)   # CHANGED (v3): only if the column exists (the v3 SSF never used it)
+  dat <- pop_dat |> add_transforms() |> clean_for_uhc(vars)
   rm(pop_dat); gc()
   message("Rows: ", nrow(dat), " | strata: ", n_distinct(dat$step_id_),
           " | elephants: ", n_distinct(dat$id))
@@ -275,19 +347,6 @@ for (nm in names(model_specs)) {
 
 # plot(uhc_results$etosha_wet["evi"])
 # plot(conf_envelope(as.data.frame(uhc_results$etosha_wet), levels = c(0.95, 1)))
-```
-
-```{r}
-# is the folder there, and what is in it?
-ssf_dir <- here("data", "SSF_results")
-dir.exists(ssf_dir)
-list.files(ssf_dir)
-
-# if that is empty or FALSE, search the project for the files
-list.files(here(), pattern = "ssf_v2_final", recursive = TRUE, full.names = TRUE)
-
-# or search the whole Arnhold folder
-list.files("~/Desktop/Arnhold", pattern = "ssf_v2_final", recursive = TRUE, full.names = TRUE)
 ```
 
 ```{r}
