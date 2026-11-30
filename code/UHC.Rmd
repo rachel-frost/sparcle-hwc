@@ -38,7 +38,10 @@ ssf_dir <- out_path("ssf_v3")
 
 #Folder with the _v2 seasonal step files (ele_trk_extract_<pop>_<season>_v2.rds) that the SSFs were fit to. 
 # CHANGED (v3): these are in outputs/ (same files the v3 SSF code reads)
-steps_dir <- out_path()
+# CHANGED: folder that contains the six ele_trk_extract_<pop>_<season>_v2.rds files (no file name at the end)
+steps_dir <- "/Users/marissabrenner/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/data/ele_trk_data"
+stopifnot(dir.exists(steps_dir))
+file.exists(file.path(steps_dir, paste0("ele_trk_extract_", rep(c("etosha", "west", "kaza"), each = 2), "_", c("wet", "dry"), "_v2.rds")))   # should be six TRUEs
 
 #covariates in SSF 
 #NOTE: no longer hard-coded. The covariates (terms) for each model are now read from the saved SSF results, 
@@ -83,13 +86,16 @@ dir.create(uhc_dir, recursive = TRUE, showWarnings = FALSE)
 # Road distance raster (CHANGED (v3): new, copied from the SSF code)
 # ---------------------------------------------------------------------
 # road_log = log(road distance km + 0.25) is not stored in the step files, so it has to be rebuilt the same way as in the SSF.
-linear_folder    <- file.path("/Users/marissabrenner/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/data/Linear_features/roads_selected_exported.shp")
-vet_fence_folder <- file.path("/Users/marissabrenner/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/data/Linear_features/all_vet_fences/dist_vetfences_500m.tif")
-road_dist_path   <- file.path(linear_folder, "dist_roads_500m.tif")
+# CHANGED: these are FOLDERS (no file name at the end); the build code adds the file names itself
+linear_folder    <- "/Users/marissabrenner/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/data/Linear_features"
+vet_fence_folder <- file.path(linear_folder, "all_vet_fences")
+road_dist_path   <- file.path(linear_folder, "dist_roads_500m.tif")   # where the new raster will be written
 
 # checks that the inputs exist BEFORE the slow part, so a wrong path fails with a clear message
 stopifnot(dir.exists(linear_folder), dir.exists(vet_fence_folder))
-dir.create(dirname(road_dist_path), recursive = TRUE, showWarnings = FALSE)   # NEW: writeRaster() will not create the folder
+stopifnot(file.exists(file.path(linear_folder, "roads_selected_exported.shp")),
+          file.exists(file.path(vet_fence_folder, "dist_vetfences_500m.tif")))
+dir.create(dirname(road_dist_path), recursive = TRUE, showWarnings = FALSE)
 
 # The raster is built once (if missing) from the same road vector used for road_cross, on the 500 m fence-distance grid.
 if (!file.exists(road_dist_path)) {
@@ -121,6 +127,13 @@ add_road_dist <- function(d, pop) {
   d
 }
 ```
+```{r}
+# find the roads shapefile and the fence-distance template
+search_roots <- path.expand(c("~/Desktop/Arnhold", "~/Desktop/Bren - Data Science"))
+search_roots <- search_roots[dir.exists(search_roots)]
+unlist(lapply(search_roots, list.files, pattern = "roads_selected_exported\\.shp$", recursive = TRUE, full.names = TRUE))
+unlist(lapply(search_roots, list.files, pattern = "dist_vetfences_500m\\.tif$", recursive = TRUE, full.names = TRUE))
+```
 
 
 ```{r}
@@ -130,7 +143,7 @@ add_road_dist <- function(d, pop) {
 # NEW: opens ssf_v3_results.rds once and pulls out (1) the covariate names and (2) the stratum column.
 # CHANGED (v3): the v3 results file holds coefficient tables (not the fitted models), so the covariates are the 'term' column
 # of each model's coefs table. The stratum column is the strata_key the SSF built (id + step_id_), which is rebuilt in load_steps().
-ssf_results <- readRDS(file.path(ssf_dir, "ssf_v3_results.rds"))
+ssf_results <- readRDS("~/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/outputs/ssf_v3/ssf_v3_results.rds")
 
 get_model_info <- function(model_name) {
   if (!model_name %in% names(ssf_results))
@@ -348,6 +361,12 @@ for (nm in names(model_specs)) {
 # plot(uhc_results$etosha_wet["evi"])
 # plot(conf_envelope(as.data.frame(uhc_results$etosha_wet), levels = c(0.95, 1)))
 ```
+
+```{r}
+# find the _v2 step files
+list.files(path.expand("~/Desktop/Arnhold/sparcle-hwc-old2"), pattern = "ele_trk_extract_.*_v2\\.rds$", recursive = TRUE, full.names = TRUE)
+```
+
 
 ```{r}
 par(mfrow = c(4, 5), mar = c(2, 2, 1, 1)) 
