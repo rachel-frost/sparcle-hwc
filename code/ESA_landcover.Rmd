@@ -881,6 +881,8 @@ plot(west_ephemeral_prox)
 #Looking at Conflict Data 
 #==============================
 library(dplyr)
+library(sf)
+library(leaflet)
 
 # 1. Load and prepare your shapefile
 conflict_data <- st_read("~/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/data/conflict_data/filt_to_nearest_conserv_grid.shp") %>%
@@ -938,7 +940,11 @@ leaflet(data = conflict_data) %>%
 
 ```{r}
 print(conflict_data)
+names(conflict_data)
+head(conflict_data)
+View(conflict_data)
 ```
+
 ```{r}
 # 1. Count the number of conflicts per year (excluding missing years)
 year_counts <- table(conflict_data$YEAR_REG)
@@ -950,8 +956,8 @@ barplot(
   las = 1,                      # Rotates Y-axis year labels so they read horizontally
   col = "#d95f02",              # Bar color
   border = NA,                  # Removes harsh bar borders
-  xlab = "Number of Conflicts", # X-axis label
-  ylab = "Year",                # Y-axis label
+  xlab = "Year", # X-axis label
+  ylab = "Number of Conflicts",                # Y-axis label
   main = "Number of Conflicts by Year"
 )
 
