@@ -946,7 +946,6 @@ View(conflict_data)
 range(conflict_data$CATEGORY, na.rm = TRUE)
 conflict_data
 library(sf)
-st_read(conflict_data)
 
 library(sf)
 
