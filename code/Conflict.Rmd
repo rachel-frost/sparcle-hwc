@@ -1,0 +1,120 @@
+---
+title: "Connectivity-Conflict Correlation"
+author: "Marissa Brenner"
+date: "2026-12-02"
+output: html_document
+---
+
+#==============================
+#CONFLICT DATA EXPLORATION 
+#==============================
+
+```{r}
+library(dplyr)
+library(sf)
+library(leaflet)
+library(foreign)
+
+# 1. Load and prepare shapefile (the 20,865 grid polygons)
+conflict_data <- st_read("~/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/data/conflict_data/filt_to_nearest_conserv_grid.shp") %>%
+  st_transform(crs = 4326) %>%
+  st_make_valid()
+
+# 2. Load the .dbf file and summarize by grid cell ('id')
+dbf_data <- read.dbf("~/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc/data/conflict_data/filt_to_nearest_conserv_events.dbf")
+
+conflict_summary <- dbf_data %>%
+  mutate(conflict = ifelse(is.na(conflict), 0, conflict)) %>%
+  group_by(id) %>%
+  summarise(
+    conflict_count = sum(conflict),
+    # Create clean 1 / 0 presence-absence column
+    conflict_pa = ifelse(sum(conflict) > 0, "1 (Conflict)", "0 (Absence)"),
+    species_list = ifelse(sum(conflict) > 0, paste(unique(na.omit(species)), collapse = ", "), "None")
+  )
+
+# 3. Join the .dbf summary onto spatial polygons
+conflict_data <- conflict_data %>%
+  left_join(conflict_summary, by = "id") %>%
+  mutate(
+    conflict_count = ifelse(is.na(conflict_count), 0, conflict_count),
+    conflict_pa = ifelse(is.na(conflict_pa), "0 (Absence)", conflict_pa)
+  )
+
+# 4. Color palette strictly for 1 vs. 0 
+pal <- colorFactor(
+  palette = c("#2b8cbe", "#e34a33"), # Blue for 0 (Absence), Red-Orange for 1 (Conflict)
+  levels = c("0 (Absence)", "1 (Conflict)")
+)
+
+# 5. Hover labels showing both 1/0 status and exact conflict count inside the cell
+popup_labels <- paste0(
+  "<strong>Status (1/0): </strong>", conflict_data$conflict_pa, "<br>",
+  "<strong>Conflict Count: </strong>", conflict_data$conflict_count, "<br>",
+  "<strong>Species: </strong>", conflict_data$species_list, "<br>",
+  "<strong>Conservancy: </strong>", conflict_data$NAME, "<br>",
+  "<strong>Region: </strong>", conflict_data$REGION, "<br>",
+  "<strong>Grid ID: </strong>", conflict_data$id
+) %>% lapply(htmltools::HTML)
+
+# 6. Map
+leaflet(data = conflict_data) %>%
+  addProviderTiles(providers$Esri.WorldGrayCanvas) %>%
+  addPolygons(
+    fillColor = ~pal(conflict_pa),
+    weight = 0.5,
+    opacity = 1,
+    color = "#333333",
+    fillOpacity = 0.75,
+    highlightOptions = highlightOptions(
+      weight = 3,
+      color = "#000000",
+      fillOpacity = 0.9,
+      bringToFront = TRUE
+    ),
+    label = popup_labels
+  ) %>%
+  addLegend(
+    pal = pal,
+    values = ~conflict_pa,
+    opacity = 0.75,
+    title = "Conflict Presence (1 / 0)",
+    position = "bottomright"
+  )
+
+```
+
+```{r}
+range(conflict_data$YEAR_REG)
+head(conflict_data)
+View(conflict_data)
+View(dbf_data)
+nrow(conflict_data)
+names(conflict_data)
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
