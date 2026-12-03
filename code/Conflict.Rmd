@@ -9,6 +9,7 @@ output: html_document
 #CONFLICT DATA EXPLORATION 
 #==============================
 
+
 ```{r}
 library(dplyr)
 library(sf)
@@ -91,22 +92,434 @@ View(conflict_data)
 View(dbf_data)
 nrow(conflict_data)
 names(conflict_data)
-
+names(dbf_data)
+unique(dbf_data$damage_typ)
 ```
 
 
+```{r}
+# =========================================================================
+# Elephant crop-damage risk model, following Ghoddousi et al. (2020)
+# "Conflict risk modeling" (pp. 1815-1816)
+#
+# ONE RUN = ONE STUDY AREA x ONE SEASON. Change `study_area` and `season` in
+# Section 0 and rerun to get all 6 analyses (Etosha / KAZA / Western x wet / dry).
+#
+# What this script does, in order:
+#   1. Build conflict_data (1 row per grid cell) from the grid + events .dbf, keeping only
+#      elephant CROP damage inside the covariate years, then subset to the study area
+#   2. Build binary cropland rasters if they don't exist yet
+#   3. Extract cell-level covariates (proportions, means, km of road/fence)
+#   4. Check collinearity (|r| > 0.60), compare models by AICc,
+#      evaluate with 10-fold CV AUC, report odds ratios (paper's Table 5)
+#   5. Predict conflict probability per cell and map it (paper's Fig. 3d)
+# =========================================================================
+library(terra)
+library(sf)
+library(dplyr)
+library(foreign)
+library(leaflet)
 
+terraOptions(progress = 1)
+Sys.setenv(SHAPE_RESTORE_SHX = "YES")   # lets GDAL rebuild a missing .shx index (as in rasterizing code)
 
+# -------------------------------------------------------------------------
+# 0. configure
+# -------------------------------------------------------------------------
+base_dir      <- path.expand("~/Desktop/Arnhold/sparcle-hwc-old2/code/sparcle-hwc")
+conflict_dir  <- file.path(base_dir, "data", "conflict_data")
+gee_folder    <- file.path(base_dir, "data", "500m_data")
+lc_data_dir   <- file.path(base_dir, "data", "ESACCI_LCCS")
+lc_bin_folder <- file.path(lc_data_dir, "landcover")
+linear_folder <- file.path(base_dir, "data", "Linear_features")
+out_dir       <- file.path(base_dir, "outputs", "conflict_outputs")
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
 
+cov_available <- 2008:2020   # years covariate rasters cover
 
+study_area       <- "Etosha"   # "KAZA", "Etosha" or "Western": which landscape to model
+season           <- "all"    # which events define the 1/0 response: "all", "wet" or "dry"
+predictor_set    <- "core"   # "core" = paper-style predictors; "extended" = + KAZA/elephant extras
+elephant_only    <- TRUE     # keep only elephant events
+crop_damage_only <- TRUE     # keep only damage_typ containing "crop"
 
+# How grid cells map to 3 study areas. Grid has no "study area" column, so we
+# assign cells using an existing column: REGION (Namibian region) or NAME (conservancy).
+# >>> EDIT after the first run, using the printed REGION table and conservancy names. <<<
+area_column <- "REGION"            # or "NAME" if areas are better defined by conservancy
+study_areas <- list(
+  KAZA    = character(0),          # placeholder guess: add others (e.g. Kavango East) if they belong
+  Etosha  = c("Omusati"),          # <-- fill in
+  Western = character(0)          # <-- fill in
+)
 
+wet_months <- c(1:4, 11:12)  # same season definitions as SSF code
+dry_months <- 5:10
 
+metric_crs <- "EPSG:32734"   # UTM 34S, used for line lengths in metres (same as SSF pipeline)
 
+# -------------------------------------------------------------------------
+# 1. BUILD conflict_data (grid cells + filtered conflict events)
+# -------------------------------------------------------------------------
+grid <- st_read(file.path(conflict_dir, "filt_to_nearest_conserv_grid.shp"), quiet = TRUE) %>%
+  st_transform(4326) %>%
+  st_make_valid()
 
+# ---- Which values can I use to define the study areas? ----
+message("Cells per ", area_column, ":")
+print(table(st_drop_geometry(grid)[[area_column]], useNA = "ifany"))
+message("Conservancies (NAME) in the grid:")
+print(sort(unique(as.character(grid$NAME))))
 
+dbf_data <- read.dbf(file.path(conflict_dir, "filt_to_nearest_conserv_events.dbf"), as.is = TRUE)
 
+# ---- CHECKS: look at these printouts the first time when run this ----
+print(table(dbf_data$damage_typ, useNA = "ifany"))                  # which crop labels exist?
+print(table(dbf_data$species,    useNA = "ifany"))
+print(table(damage_typ = dbf_data$damage_typ, conflict = dbf_data$conflict, useNA = "ifany"))
+# ^ if `conflict` is already 1 only for crop damage, the cross-table shows it
 
+events <- dbf_data %>%
+  mutate(
+    conflict = ifelse(is.na(conflict), 0, conflict),   # cells with no events have NA rows
+    yr       = as.integer(as.character(year)),         # EVENT date (YEAR_REG/MONTH_REG are
+    mon      = as.integer(as.character(month)),        #   the conservancy's registration date)
+    is_event = conflict > 0,
+    is_ele   = grepl("elephant", tolower(species)),
+    is_crop  = grepl("crop", tolower(damage_typ))      # catches "Crop damage" and "CRop damage"
+  )
+
+# Analysis window = covariate years that fall inside the conflict record.
+# Years outside the conflict record can't be used: "no events" there would mean
+# "not recorded", not "no conflict".
+record_years   <- range(events$yr[events$is_event], na.rm = TRUE)
+analysis_years <- cov_available[cov_available >= record_years[1] & cov_available <= record_years[2]]
+message("Conflict record: ", record_years[1], "-", record_years[2],
+        " | covariate years used: ", min(analysis_years), "-", max(analysis_years))
+
+events <- events %>%
+  mutate(
+    in_window = is_event & yr %in% analysis_years & mon %in% 1:12,
+    keep      = in_window & (!elephant_only | is_ele) & (!crop_damage_only | is_crop),
+    keep_wet  = keep & mon %in% wet_months,
+    keep_dry  = keep & mon %in% dry_months
+  )
+
+message("ALL AREAS: events with conflict flag: ", sum(events$is_event),
+        " | missing year/month: ",            sum(events$is_event & (is.na(events$yr) | is.na(events$mon))),
+        " | inside analysis window: ",        sum(events$in_window),
+        " | after species/damage filters: ",  sum(events$keep),
+        " (wet ", sum(events$keep_wet), ", dry ", sum(events$keep_dry), ")")
+
+conflict_summary <- events %>%
+  group_by(id) %>%
+  summarise(
+    conflict_all = sum(keep),
+    conflict_wet = sum(keep_wet),
+    conflict_dry = sum(keep_dry)
+  )
+
+conflict_data <- grid %>%
+  left_join(conflict_summary, by = "id") %>%
+  mutate(
+    across(c(conflict_all, conflict_wet, conflict_dry), ~ ifelse(is.na(.x), 0, .x)),
+    conflict_count = conflict_all,
+    conflict_pa    = ifelse(conflict_all > 0, "1 (Conflict)", "0 (Absence)")
+  )
+
+# Response for THIS run: 1 = at least one event of the chosen season in the cell (paper: binomial
+# presence/absence per cell). Only the response changes by season, the covariates do not.
+cells <- conflict_data %>%
+  mutate(conflict = as.integer(.data[[paste0("conflict_", season)]] > 0))
+
+# ---- Subset to the chosen study area (everything below uses ONLY these cells) ----
+area_values <- study_areas[[study_area]]
+if (length(area_values) == 0) {
+  stop("study_areas$", study_area, " is empty. Use the printed ", area_column,
+       " / NAME values above to fill it in (Section 0).")
+}
+cells <- cells[as.character(cells[[area_column]]) %in% area_values, ]
+if (nrow(cells) == 0) {
+  stop("No cells for ", study_area, " with ", area_column, " in: ", paste(area_values, collapse = ", "),
+       ". Check spelling against the printed table.")
+}
+if (anyDuplicated(cells$id) > 0) {
+  message("Duplicate cell ids found; keeping the first of each.")
+  cells <- cells[!duplicated(cells$id), ]
+}
+
+message(study_area, " / ", season, ": ", nrow(cells), " cells | conflict cells: ", sum(cells$conflict),
+        " (", round(100 * mean(cells$conflict), 1), "%)")
+if (sum(cells$conflict) < 30) warning("Fewer than 30 conflict cells: expect an unstable model.")
+print(summary(as.numeric(st_area(cells)) / 1e6))   # cell area in km2 (paper used 6 x 6 = 36 km2)
+# NOTE: absence = "no recorded event". Check this reflects real absence and not under-reporting.
+
+# -------------------------------------------------------------------------
+# 2. BINARY CROPLAND RASTERS (skipped for years that already exist)
+#    The paper's key predictor is the PROPORTION of cropland in a cell (Table 3/5).
+#    Mean of a 0/1 raster inside a cell = proportion of the cell in that class.
+# -------------------------------------------------------------------------
+crop_classes <- c(10, 12, 20, 30, 40)   # same cropland definition as SSF code
+# (ESA also has class 11 = rainfed herbaceous crop; consider adding it)
+
+nc_path <- function(year) {
+  if (year %in% 2008:2015) {
+    file.path(lc_data_dir, sprintf("ESACCI-LC-L4-LCCS-Map-300m-P1Y-%d-v2.0.7cds.area-subset.-16.5.25.5.-21.5.12.5.nc", year))
+  } else {
+    file.path(lc_data_dir, sprintf("C3S-LC-L4-LCCS-Map-300m-P1Y-%d-v2.1.1.area-subset.-16.5.25.5.-21.5.12.5.nc", year))
+  }
+}
+
+terrain <- rast(file.path(gee_folder, "terrain_rast_500m.tif"))   # also our 500 m template grid
+dir.create(lc_bin_folder, showWarnings = FALSE, recursive = TRUE)
+
+for (yr in analysis_years) {
+  out_file <- file.path(lc_bin_folder, sprintf("lc_cropland_%d.tif", yr))
+  if (file.exists(out_file)) next
+  lc  <- crop(rast(nc_path(yr), subds = "lccs_class"), ext(12.5, 25.5, -21.5, -16.5))
+  rcl <- matrix(c(crop_classes, rep(1, length(crop_classes))), ncol = 2)
+  bin <- classify(lc, rcl, others = 0)                          # 1 = cropland, 0 = other, NoData stays NA
+  bin <- project(bin, terrain[[1]], method = "near")            # "near" keeps it strictly 0/1
+  writeRaster(bin, out_file, overwrite = TRUE, datatype = "INT1U", NAflag = 255)
+  message("wrote ", basename(out_file))
+}
+
+# -------------------------------------------------------------------------
+# 3. CELL-LEVEL COVARIATES (only for the cells in the chosen study area)
+# -------------------------------------------------------------------------
+# (a) Raster covariates: area-weighted mean of the raster inside each cell
+#     (exact = TRUE weights each pixel by how much of it falls inside the cell).
+cell_vect <- vect(cells)
+
+cell_mean <- function(r) {
+  v <- if (same.crs(cell_vect, r)) cell_vect else project(cell_vect, crs(r))
+  terra::extract(r, v, fun = mean, na.rm = TRUE, exact = TRUE, ID = FALSE)[[1]]
+}
+
+# Proportion of each cell in a land-cover class, averaging the annual rasters over
+# analysis_years (every year in the window counts equally)
+lc_prop <- function(type) {
+  files <- file.path(lc_bin_folder, sprintf("lc_%s_%d.tif", type, analysis_years))
+  if (!all(file.exists(files))) stop("Missing binary rasters for ", type)
+  mean(rast(files), na.rm = TRUE)
+}
+
+if (!all(c("elevation", "slope") %in% names(terrain))) {
+  stop("terrain layer names are: ", paste(names(terrain), collapse = ", "), ". Edit below.")
+}
+
+# (b) Line features: kilometres of road / fence inside each cell, measured directly from the
+#     shapefile. This is the paper's definition ("Length (km) of primary roads in cell", Table 1).
+cells_m <- st_transform(cells, metric_crs)
+
+line_km_per_cell <- function(shp_name) {
+  shp <- file.path(linear_folder, shp_name)
+  if (!file.exists(shp)) stop("Shapefile not found: ", shp)
+  lines  <- st_read(shp, quiet = TRUE) %>% st_zm() %>% st_transform(metric_crs) %>% st_make_valid()
+  lines  <- st_sf(geometry = st_geometry(lines))
+  pieces <- suppressWarnings(st_intersection(select(cells_m, id), lines))   # line pieces clipped to each cell
+  pieces <- pieces[st_is(pieces, c("LINESTRING", "MULTILINESTRING")), ]
+  pieces$km <- as.numeric(st_length(pieces)) / 1000
+  km  <- tapply(pieces$km, pieces$id, sum)
+  out <- as.numeric(km[as.character(cells$id)])
+  out[is.na(out)] <- 0                                                     # no line in the cell = 0 km
+  message("  ", shp_name, ": ", round(sum(out)), " km in total, ", sum(out > 0), " cells with some")
+  out
+}
+
+# Core covariates (always built)
+cov_df <- data.frame(
+  id           = cells$id,
+  cropland     = cell_mean(lc_prop("cropland")),
+  tree_cover   = cell_mean(lc_prop("tree_cover")),   # the paper's "forest"
+  elevation    = cell_mean(terrain[["elevation"]]),
+  slope        = cell_mean(terrain[["slope"]]),      # ruggedness proxy
+  road_km      = line_km_per_cell("roads_selected_exported.shp")
+)
+
+# Extended covariates (only built when predictor_set == "extended")
+if (predictor_set == "extended") {
+  pop_all <- rast(file.path(gee_folder, "worldPop_comb_img_500m.tif"))
+  pop_idx <- analysis_years - 1999                 # layer index = year - 1999 (as in old code)
+  stopifnot(max(pop_idx) <= nlyr(pop_all))
+  pop <- mean(pop_all[[pop_idx]], na.rm = TRUE)
+
+  cov_df$shrubland <- cell_mean(lc_prop("shrubland"))
+  cov_df$grassland <- cell_mean(lc_prop("grassland"))
+  cov_df$log_pop   <- log1p(cell_mean(pop))        # log because population is very right-skewed
+  cov_df$fence_km  <- line_km_per_cell("KAZA_vet_fences_exported.shp")
+
+  rivers_file <- file.path(linear_folder, "kaza_ephemeral_rivers_prox_1k_500m.tif")  # proximity surface
+  if (file.exists(rivers_file)) {
+    cov_df$river_prox <- cell_mean(rast(rivers_file))
+  } else {
+    message("river_prox skipped: file not found: ", rivers_file)
+  }
+}
+
+# -------------------------------------------------------------------------
+# 4. PREDICTORS
+#    CORE     = what the paper used or its text implies: cropland and forest (Table 3), plus the
+#               occupancy covariates elevation, ruggedness and road density (Table 1; p. 1815).
+#    EXTENDED = my additions for elephants (not from the paper).
+#    Hypotheses (like Table 3): cropland +, road_km +, log_pop +, river_prox +,
+#    fence_km -, the rest unknown. 
+# -------------------------------------------------------------------------
+core_predictors     <- c("cropland", "tree_cover", "elevation", "slope", "road_km")
+extended_predictors <- c(core_predictors, "shrubland", "grassland",
+                         "fence_km", "river_prox", "log_pop")
+predictors <- if (predictor_set == "core") core_predictors else extended_predictors
+predictors <- intersect(predictors, names(cov_df))   # drops anything that couldn't be built
+message("Predictors in use: ", paste(predictors, collapse = ", "))
+
+model_df <- cells %>%
+  st_drop_geometry() %>%
+  select(id, conflict) %>%
+  left_join(cov_df, by = "id")
+
+n_before <- nrow(model_df)
+model_df <- model_df[complete.cases(model_df[, predictors]), ]
+message("Dropped ", n_before - nrow(model_df), " cells with missing covariates.")
+
+# Drop predictors with no variation in this area (e.g. no roads/cropland at all), since they
+# can't be scaled or fitted
+has_variation <- sapply(model_df[, predictors, drop = FALSE], function(x) sd(x) > 0)
+if (any(!has_variation)) {
+  message("Dropped predictors with no variation in ", study_area, ": ",
+          paste(predictors[!has_variation], collapse = ", "))
+  predictors <- predictors[has_variation]
+}
+
+# Scale to mean 0, SD 1 WITHIN this study area (the paper scaled covariates, p. 1813).
+# Odds ratios are then "per 1 SD increase" and comparable across predictors.
+model_df <- model_df %>%
+  mutate(across(all_of(predictors), ~ as.numeric(scale(.x))))
+
+# -------------------------------------------------------------------------
+# 5. COLLINEARITY (paper: Pearson |r| < 0.60, pp. 1813 and 1815)
+#    The paper could only use forest OR cropland in a model because they were so correlated
+#    (Table 1 footnote d). The same rule is enforced automatically below.
+# -------------------------------------------------------------------------
+cor_mat <- cor(model_df[, predictors])
+hi <- which(abs(cor_mat) > 0.60 & upper.tri(cor_mat), arr.ind = TRUE)
+if (nrow(hi) > 0) {
+  message("Highly correlated pairs (never allowed in the same model):")
+  for (k in seq_len(nrow(hi))) {
+    message(sprintf("  %s vs %s: r = %.2f",
+                    rownames(cor_mat)[hi[k, 1]], colnames(cor_mat)[hi[k, 2]], cor_mat[hi[k, 1], hi[k, 2]]))
+  }
+}
+
+# -------------------------------------------------------------------------
+# 6. MODEL SELECTION (paper: AICc, dAICc < 2, model averaging; pp. 1814-1815)
+#    Fit every combination of up to 5 predictors with no collinear pair.
+# -------------------------------------------------------------------------
+max_vars <- min(5, length(predictors))
+all_sets <- unlist(lapply(1:max_vars, function(k) combn(predictors, k, simplify = FALSE)),
+                   recursive = FALSE)
+
+no_collinear_pair <- function(vars) {
+  if (length(vars) < 2) return(TRUE)
+  m <- abs(cor_mat[vars, vars])
+  all(m[upper.tri(m)] <= 0.60)
+}
+all_sets <- Filter(no_collinear_pair, all_sets)
+message("Fitting ", length(all_sets), " candidate models ...")
+
+n <- nrow(model_df)
+aicc <- function(fit) {
+  k <- length(coef(fit))
+  AIC(fit) + (2 * k * (k + 1)) / (n - k - 1)   # small-sample correction (matters when cells are few)
+}
+fit_set <- function(vars) glm(reformulate(vars, response = "conflict"),
+                              data = model_df, family = binomial(link = "logit"))
+
+results <- bind_rows(lapply(seq_along(all_sets), function(i) {
+  f <- fit_set(all_sets[[i]])
+  data.frame(idx = i, model = paste(all_sets[[i]], collapse = " + "),
+             K = length(coef(f)), AICc = aicc(f))
+})) %>%
+  mutate(delta  = AICc - min(AICc),
+         weight = exp(-0.5 * delta) / sum(exp(-0.5 * delta))) %>%
+  arrange(AICc)
+
+print(head(results, 10), row.names = FALSE)
+top_models <- filter(results, delta < 2)    # paper's dAICc < 2 rule
+message(nrow(top_models), " model(s) within dAICc < 2")
+
+# -------------------------------------------------------------------------
+# 7. BEST MODEL: Table-5-style output + 10-fold CV AUC
+# -------------------------------------------------------------------------
+best_fit <- fit_set(all_sets[[results$idx[1]]])
+print(summary(best_fit))
+
+est <- summary(best_fit)$coefficients
+ci  <- confint.default(best_fit)    # Wald 95% CI (fast)
+table5 <- data.frame(
+  Coefficient = rownames(est),
+  Estimate = est[, 1], SE = est[, 2], Z = est[, 3], p = est[, 4],
+  Odds = exp(est[, 1]), CI_low = exp(ci[, 1]), CI_high = exp(ci[, 2]),
+  row.names = NULL
+)
+print(table5)   # Odds > 1 = higher conflict odds per +1 SD of that variable
+
+# Rank-based AUC (identical to the Mann-Whitney AUC), no extra packages needed
+auc <- function(y, p) {
+  r <- rank(p); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+# Paper: 10 folds, each with an equal number of conflict cases. Done by dealing
+# conflict and non-conflict cells separately into the 10 folds.
+set.seed(42)
+fold <- integer(n)
+fold[model_df$conflict == 1] <- sample(rep(1:10, length.out = sum(model_df$conflict == 1)))
+fold[model_df$conflict == 0] <- sample(rep(1:10, length.out = sum(model_df$conflict == 0)))
+
+cv_auc <- sapply(1:10, function(k) {
+  train <- model_df[fold != k, ]
+  test  <- model_df[fold == k, ]
+  f <- glm(formula(best_fit), data = train, family = binomial)
+  auc(test$conflict, predict(f, newdata = test, type = "response"))
+})
+message("10-fold CV AUC: mean = ", round(mean(cv_auc), 3), " (paper's best model: 0.73)")
+# CAUTION: neighbouring cells are spatially autocorrelated, so random folds probably
+# overstate AUC. A stricter test later: spatial-block folds (e.g. by conservancy NAME).
+
+# -------------------------------------------------------------------------
+# 8. PREDICTED CONFLICT PROBABILITY PER CELL (paper's Fig. 3d)
+#    Average the predictions of all models within dAICc < 2, weighted by AICc weight
+#    (paper: model averaging when more than one model qualifies).
+#    These predictions cover only the cells in THIS study area's conflict grid. To get risk
+#    over whole movement-study landscape later, the same covariate extraction can be
+#    run on a grid covering that landscape (and be careful about extrapolating beyond the
+#    covariate range of these conservancy cells).
+# -------------------------------------------------------------------------
+w <- top_models$weight / sum(top_models$weight)
+pred_mat <- sapply(top_models$idx, function(i) predict(fit_set(all_sets[[i]]), type = "response"))
+model_df$conflict_prob <- as.numeric(as.matrix(pred_mat) %*% w)
+
+cells_out <- cells %>% left_join(select(model_df, id, conflict_prob), by = "id")
+
+tag <- paste0(study_area, "_", season, "_", predictor_set)
+saveRDS(best_fit, file.path(out_dir, paste0("crop_glm_", tag, ".rds")))
+write.csv(results, file.path(out_dir, paste0("model_selection_", tag, ".csv")), row.names = FALSE)
+write.csv(table5,  file.path(out_dir, paste0("best_model_table_", tag, ".csv")), row.names = FALSE)
+st_write(cells_out, file.path(out_dir, paste0("crop_pred_", tag, ".gpkg")), delete_dsn = TRUE, quiet = TRUE)
+
+pal <- colorNumeric("YlOrRd", domain = c(0, 1), na.color = "#cccccc")
+leaflet(cells_out) %>%
+  addProviderTiles(providers$Esri.WorldGrayCanvas) %>%
+  addPolygons(
+    fillColor = ~pal(conflict_prob), weight = 0.3, color = "#333333", fillOpacity = 0.8,
+    label = lapply(paste0("<strong>Grid ID: </strong>", cells_out$id,
+                          "<br><strong>Observed (", study_area, ", ", season, "): </strong>", cells_out$conflict,
+                          "<br><strong>Conservancy: </strong>", cells_out$NAME,
+                          "<br><strong>Predicted P(conflict): </strong>", round(cells_out$conflict_prob, 2)),
+                   htmltools::HTML)
+  ) %>%
+  addLegend(pal = pal, values = c(0, 1), title = paste0("P(conflict): ", study_area), position = "bottomright")
+```
 
 
 
